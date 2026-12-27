@@ -198,18 +198,31 @@ def _set_current_project() -> Solver:
     return solve
 
 
-def guarded_solver() -> Solver:
+def guarded_solver(compaction_threshold: int | float | None = None) -> Solver:
     """The default react agent, but with leak-guarded bash/python tools scoped to each sample's target library.
 
     Used by the ``harbor`` task builder in place of the stock ``react(...)`` solver only when
     ``NL2REPO_BLOCKLIST`` is set (NL2Repo-Bench), so every other Harbor task is unaffected.
+
+    Args:
+        compaction_threshold: Compaction trigger. An int (or float > 1) is an absolute token
+            count; a float <= 1.0 is a fraction of the model's context window. Passing an
+            absolute int sidesteps inspect-ai's vLLM context-window discovery race (it can
+            resolve the fractional threshold against the 128k default before the real window is
+            learned, killing long trajectories with "Compaction insufficient"). ``None`` keeps
+            CompactionEdit's 0.9-of-window default.
     """
+    compaction = (
+        CompactionEdit()
+        if compaction_threshold is None
+        else CompactionEdit(threshold=compaction_threshold)
+    )
     return chain(
         _set_current_project(),
         as_solver(
             react(
                 tools=[guarded_bash(timeout=300), guarded_python(timeout=300), update_plan()],
-                compaction=CompactionEdit(),
+                compaction=compaction,
             )
         ),
     )

@@ -48,6 +48,7 @@ def harbor(
     override_cpus: int | None = None,
     override_memory_mb: int | None = None,
     override_gpus: int | None = None,
+    compaction_threshold: int | float | None = None,
 ) -> Task:
     """Harbor task loader for Inspect AI.
 
@@ -70,6 +71,12 @@ def harbor(
         override_cpus: Override the number of CPUs for the environment.
         override_memory_mb: Override the memory (in MB) for the environment.
         override_gpus: Override the number of GPUs for the environment.
+        compaction_threshold: ReAct compaction trigger. An int (or float > 1) is an absolute
+            token count; a float <= 1.0 is a fraction of the model's context window (the
+            default is 0.9). Pass the served window's 0.9 fraction as an absolute int (e.g.
+            235929 for a 262144 window) to sidestep inspect-ai's vLLM context-window discovery
+            race, which can resolve a fractional threshold against the 128k default before the
+            real window is learned and kill long trajectories with "Compaction insufficient".
 
     Returns:
         Task: Configured Inspect AI task
@@ -107,14 +114,26 @@ def harbor(
     # reference library instead of building it. When NL2REPO_BLOCKLIST is set, swap in a solver whose bash/python
     # tools block fetching each sample's own target library; otherwise behave exactly as before (every other
     # Harbor task is unaffected). See inspect_harbor/_harbor/nl2repo_guard.py.
+    # Env fallback: the per-dataset tasks in _tasks.py (auto-generated) call harbor() without a
+    # compaction_threshold arg, so NL2REPO_COMPACTION_THRESHOLD lets run_eval.sh set it without
+    # editing that generated file (same pattern as NL2REPO_BLOCKLIST). An explicit arg wins.
+    if compaction_threshold is None:
+        _ct_env = os.environ.get("NL2REPO_COMPACTION_THRESHOLD")
+        if _ct_env:
+            compaction_threshold = float(_ct_env) if "." in _ct_env else int(_ct_env)
+    compaction = (
+        CompactionEdit()
+        if compaction_threshold is None
+        else CompactionEdit(threshold=compaction_threshold)
+    )
     if os.environ.get("NL2REPO_BLOCKLIST"):
         from inspect_harbor._harbor.nl2repo_guard import guarded_solver
 
-        harbor_solver = guarded_solver()
+        harbor_solver = guarded_solver(compaction_threshold=compaction_threshold)
     else:
         harbor_solver = react(
             tools=[bash(timeout=300), python(timeout=300), update_plan()],
-            compaction=CompactionEdit(),
+            compaction=compaction,
         )
 
     return Task(

@@ -89,6 +89,39 @@ def harbor_to_compose_config(
 
         if compose_config.services:
             _, default_service = _find_default_service(compose_config)
+            # Mark the agent service as inspect_ai's default. inspect_ai recognizes a service keyed
+            # "default" or carrying `x-default: true`; Harbor names it "main". A multi-service compose
+            # whose default is not keyed "default" (e.g. NL2Repo-Bench's "main" + "tester") otherwise
+            # fails sample init with "No 'default' service found". We set x-default via the *hyphenated
+            # extra key* rather than ComposeService.x_default, because inspect_ai round-trips the
+            # sample's ComposeConfig through model_dump()/model_validate() *without* by_alias: the real
+            # field (alias "x-default", no populate_by_name) would serialize as a bare "x_default" key
+            # and reload as an ignored extra, resetting the field to None. A hyphenated extra key
+            # round-trips verbatim and re-populates the real field on reload via its alias, and docker
+            # compose accepts x-* extension fields. This keeps the original "main" key intact.
+            _mark_default_service(default_service)
+            # Harbor's default/agent service inherits [environment].docker_image when it declares neither
+            # image nor build (e.g. NL2Repo-Bench, whose compose `main` service is bare and relies on the
+            # task.toml base image). inspect_ai's compose validation requires every service to name an image.
+            if (
+                default_service.image is None
+                and default_service.build is None
+                and env_config.docker_image
+            ):
+                default_service.image = env_config.docker_image
+            # Keep the agent/default service alive. inspect_ai execs the agent and
+            # the verifier into this service, so it must stay running; a bare Harbor
+            # `main` service (e.g. NL2Repo-Bench) declares no command and inherits the
+            # base image's CMD (nikolaik/python-nodejs runs `python3`, which exits at
+            # once with no TTY), so the container stops immediately and sample init
+            # fails with "No 'default' service found". The programmatic (Dockerfile /
+            # docker_image) branch already sets this; mirror it here. init=True reaps
+            # the children the agent spawns and lets teardown signal the container.
+            # Sidecars (e.g. NL2Repo's tester) keep their own command and are untouched.
+            if default_service.command is None and default_service.entrypoint is None:
+                default_service.command = "tail -f /dev/null"
+            if default_service.init is None:
+                default_service.init = True
             if cpus is not None:
                 default_service.cpus = cpus
             if memory_mb is not None:
@@ -110,6 +143,15 @@ def harbor_to_compose_config(
                         "ignoring the task.toml one.",
                         harbor_task.name,
                     )
+
+            # Share Harbor's /logs/* dirs between the agent and sidecar services via named volumes.
+            # The task compose bind-mounts them from ${HOST_*_LOGS_PATH}, which _expand_compose_vars cannot
+            # resolve to a real host path (its documented limitation), yielding an invalid source like
+            # "/logs/verifier" that fails with "error while creating mount source path". A tester sidecar
+            # (e.g. NL2Repo-Bench) writes reward.txt into /logs/verifier and the scorer reads it from the
+            # agent (default) service, so both must see the same dir. Convert each /logs mount to a per-sample
+            # named volume and mount it on the default service too.
+            _share_log_dir_mounts(compose_config, default_service)
 
             # Network isolation applies to all services.
             if _is_no_network(harbor_task.config):
@@ -241,6 +283,18 @@ def _user_to_str(user: str | int | None) -> str | None:
     return str(user) if user is not None else None
 
 
+def _mark_default_service(svc: ComposeService) -> None:
+    """Mark ``svc`` as inspect_ai's default compose service in a round-trip-safe way.
+
+    Sets ``x-default: true`` as a hyphenated extra field rather than assigning the model's
+    ``x_default`` attribute, so the marker survives inspect_ai's no-by_alias round-trip of the
+    sample's ComposeConfig (see the call site for the full explanation).
+    """
+    if svc.__pydantic_extra__ is None:
+        object.__setattr__(svc, "__pydantic_extra__", {})
+    svc.__pydantic_extra__["x-default"] = True
+
+
 def _find_default_service(config: ComposeConfig) -> tuple[str, ComposeService]:
     """Find the default service in a compose config.
 
@@ -254,6 +308,60 @@ def _find_default_service(config: ComposeConfig) -> tuple[str, ComposeService]:
             return candidate, config.services[candidate]
     name = next(iter(config.services))
     return name, config.services[name]
+
+
+def _share_log_dir_mounts(
+    compose_config: ComposeConfig, default_service: ComposeService
+) -> None:
+    """Convert ``/logs/*`` bind mounts into per-sample named volumes shared across services.
+
+    Harbor's compose shares its log dirs (``/logs/verifier`` etc.) between the agent and any sidecar
+    (verifier/tester) service via host bind mounts of ``${HOST_*_LOGS_PATH}``. inspect_harbor cannot resolve
+    those to real host paths, so the expanded source is an absolute ``/logs/...`` path that does not exist on
+    the host. Replacing each such mount with a named volume (scoped per compose project, i.e. per sample) both
+    fixes the invalid source and keeps the dir shared, and we mount the same volumes on the agent (default)
+    service so the scorer, which reads ``reward.txt`` there, sees what the sidecar wrote.
+    """
+
+    def split_mount(v: str) -> tuple[str, str, str | None] | None:
+        parts = v.split(":")
+        if len(parts) < 2:
+            return None
+        return parts[0], parts[1], (parts[2] if len(parts) > 2 else None)
+
+    shared: dict[str, str] = {}  # target path -> named volume
+
+    for svc in compose_config.services.values():
+        if not svc.volumes:
+            continue
+        new_vols: list[Any] = []
+        for v in svc.volumes:
+            parsed = split_mount(v) if isinstance(v, str) else None
+            if parsed and parsed[0].startswith("/logs"):
+                src, tgt, mode = parsed
+                volname = "hb" + src.replace("/", "_").replace(".", "_")
+                shared[tgt] = volname
+                new_vols.append(f"{volname}:{tgt}" + (f":{mode}" if mode else ""))
+            else:
+                new_vols.append(v)
+        svc.volumes = new_vols
+
+    if not shared:
+        return
+
+    default_targets = {
+        split_mount(v)[1]
+        for v in (default_service.volumes or [])
+        if isinstance(v, str) and split_mount(v)
+    }
+    default_vols: list[Any] = list(default_service.volumes or [])
+    declared = dict(compose_config.volumes or {})
+    for tgt, volname in shared.items():
+        if tgt not in default_targets:
+            default_vols.append(f"{volname}:{tgt}")
+        declared.setdefault(volname, None)
+    default_service.volumes = default_vols
+    compose_config.volumes = declared
 
 
 def _harbor_healthcheck_to_compose(
