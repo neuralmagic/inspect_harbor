@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import os
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
@@ -102,12 +103,23 @@ def harbor(
         for ht, sid in zip(harbor_task_objects, sample_ids, strict=True)
     ]
 
-    return Task(
-        dataset=samples,
-        solver=react(
+    # NL2Repo-Bench tasks are named after real libraries and run with network, so an agent could fetch the
+    # reference library instead of building it. When NL2REPO_BLOCKLIST is set, swap in a solver whose bash/python
+    # tools block fetching each sample's own target library; otherwise behave exactly as before (every other
+    # Harbor task is unaffected). See inspect_harbor/_harbor/nl2repo_guard.py.
+    if os.environ.get("NL2REPO_BLOCKLIST"):
+        from inspect_harbor._harbor.nl2repo_guard import guarded_solver
+
+        harbor_solver = guarded_solver()
+    else:
+        harbor_solver = react(
             tools=[bash(timeout=300), python(timeout=300), update_plan()],
             compaction=CompactionEdit(),
-        ),
+        )
+
+    return Task(
+        dataset=samples,
+        solver=harbor_solver,
         scorer=harbor_scorer(),
     )
 
