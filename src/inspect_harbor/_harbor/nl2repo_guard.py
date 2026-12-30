@@ -25,10 +25,10 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from inspect_ai.agent import as_solver, react
+from inspect_ai.agent import AgentPrompt, as_solver, react
 from inspect_ai.model import CompactionEdit
 from inspect_ai.solver import Solver, chain, solver
-from inspect_ai.tool import Tool, bash, python, tool, update_plan
+from inspect_ai.tool import Tool, bash, python, text_editor, tool, update_plan
 
 logger = logging.getLogger(__name__)
 
@@ -198,11 +198,71 @@ def _set_current_project() -> Solver:
     return solve
 
 
+# Coding-agent instructions for NL2Repo-Bench. The stock react agent runs with a generic "submit the best
+# possible answer" assistant prompt and no statement of the grading contract, so models build plausible code that
+# the hidden reference suite cannot import (e.g. a src/ layout, or a top-level name that does not match) and score
+# 0 across all of a task's tests — unrepresentative of their coding ability. The official benchmark harnesses
+# (OpenHands CodeActAgent, Claude Code) are strong coding agents that operate with this contract understood. These
+# instructions state the *environment and grading contract and generic Python-packaging conventions* — not any
+# hidden test content or solution — so the score reflects whether the model can implement the documented library.
+_NL2REPO_INSTRUCTIONS = """You are an expert Python software engineer. Your task is to implement a complete, \
+production-quality, installable Python library FROM SCRATCH in the /workspace directory, based solely on the \
+natural-language requirements document provided by the user. Implement every module, class, function, and \
+behavior the document describes — do not leave stubs, placeholders, or TODOs.
+
+HOW YOUR WORK IS GRADED (this determines your score — read carefully):
+- When you call submit(), a HIDDEN reference test suite grades your repository. The grader installs your project \
+with `pip install -e .` from /workspace and then runs `pytest tests`. Your score is the fraction of the \
+reference test cases that pass, so partial but correct implementations earn partial credit.
+- The reference tests replace any tests you write: any `tests/` directory you create is DELETED before grading. \
+Writing and running your own quick checks is useful to catch bugs, but it does not earn points — do not rely on \
+your own tests passing as evidence of your score.
+- The hidden tests import your package by its canonical name and use the public API directly, so your library \
+MUST install cleanly and expose the EXACT top-level package/module name and public API (module paths, class \
+names, function names, signatures, and constants) described in the requirements. Any name or import mismatch \
+makes the affected tests error out and score 0.
+
+PACKAGING REQUIREMENTS (follow these to avoid a zero score from an un-importable package):
+- A flat layout is strongly recommended: put the package directory directly under /workspace \
+(e.g. /workspace/<package_name>/__init__.py) with a pyproject.toml (or setup.py) at the /workspace root. Avoid a \
+src/ layout unless you configure package discovery for it correctly — a misconfigured src/ layout is the most \
+common cause of a 0 score.
+- The importable top-level name must be the library's canonical module name as given in the requirements \
+(for example, a project called "aiofiles" must be importable as `import aiofiles`). Re-export the documented \
+top-level public symbols from the package's `__init__.py`.
+- Declare all third-party runtime dependencies in your pyproject/setup so `pip install -e .` installs them. \
+Installing third-party *dependencies* is allowed; downloading, cloning, or vendoring the target library itself \
+is not — you must implement it yourself.
+
+RECOMMENDED WORKFLOW:
+1. Read the ENTIRE requirements document first and enumerate every module, class, function, and behavior, noting \
+the exact names and any module file paths the document references.
+2. Create pyproject.toml and the package skeleton with the correct flat layout and the exact names.
+3. Implement all features in full, using the text-editor tool for precise multi-file creation and edits rather \
+than shell heredocs.
+4. Run `pip install -e .` and `python -c "import <package_name>"` to confirm the project installs and imports \
+with no errors, and fix every packaging/import error before continuing.
+5. Write small scratch checks that exercise the public API against the described behavior, and iterate until the \
+behavior matches the specification.
+6. Call submit() only once the library is complete, installs cleanly with `pip install -e .`, and imports \
+successfully. Use the turns available to you; do not submit a partial or non-installing implementation."""
+
+
 def guarded_solver(compaction_threshold: int | float | None = None) -> Solver:
-    """The default react agent, but with leak-guarded bash/python tools scoped to each sample's target library.
+    """A coding-agent react solver with leak-guarded tools, scoped to each sample's target library.
 
     Used by the ``harbor`` task builder in place of the stock ``react(...)`` solver only when
-    ``NL2REPO_BLOCKLIST`` is set (NL2Repo-Bench), so every other Harbor task is unaffected.
+    ``NL2REPO_BLOCKLIST`` is set (NL2Repo-Bench), so every other Harbor task is unaffected. Beyond the leak
+    guard, this differs from the stock react agent in ways that make the score representative of the model's
+    coding ability (matching the spirit of the official OpenHands/Claude Code harnesses) rather than of the
+    generic "submit an answer" scaffold:
+
+    * a coding-agent system prompt (:data:`_NL2REPO_INSTRUCTIONS`) that states the install/pytest grading
+      contract and flat-layout packaging convention — without which models build plausible code that the hidden
+      suite cannot import and score 0 across a whole task;
+    * a ``text_editor`` tool for precise multi-file editing (the stock agent only had bash/python, so it churned
+      with ``cat``/``sed`` heredocs); and
+    * a longer 600 s tool timeout for installs and test runs.
 
     Args:
         compaction_threshold: Compaction trigger. An int (or float > 1) is an absolute token
@@ -221,7 +281,13 @@ def guarded_solver(compaction_threshold: int | float | None = None) -> Solver:
         _set_current_project(),
         as_solver(
             react(
-                tools=[guarded_bash(timeout=300), guarded_python(timeout=300), update_plan()],
+                prompt=AgentPrompt(instructions=_NL2REPO_INSTRUCTIONS),
+                tools=[
+                    guarded_bash(timeout=600),
+                    guarded_python(timeout=600),
+                    text_editor(timeout=600),
+                    update_plan(),
+                ],
                 compaction=compaction,
             )
         ),
